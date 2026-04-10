@@ -22,15 +22,9 @@ Send a text or voice message from Telegram, and Orchestra picks it up, executes 
 
 ## Screenshots
 
-> Screenshots coming soon — see [`screenshots/TAKE_SCREENSHOTS.md`](screenshots/TAKE_SCREENSHOTS.md) for the list of screenshots to capture.
-
-<!-- Uncomment these as you add the actual screenshot files:
-![Project selection](screenshots/projects.png)
-![Voice transcription](screenshots/voice.png)
-![TODO list](screenshots/todos.png)
-![Orchestra status](screenshots/orchestra.png)
-![Ask Claude](screenshots/ask.png)
--->
+| Project selection | TODO list | Voice message | Chat with Claude |
+|---|---|---|---|
+| ![Projects](screenshots/projects.jpg) | ![TODOs](screenshots/todos.jpg) | ![Voice](screenshots/voice.jpg) | ![Ask Claude](screenshots/ask-claude.jpg) |
 
 ## Architecture
 
