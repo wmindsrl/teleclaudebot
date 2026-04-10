@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="screenshots/avatar.png" width="200" alt="TeleClaudeBot">
+</p>
+
 # TeleClaudeBot
 
 Manage your coding projects from your phone. A two-component system that combines a **Telegram Bot** for mobile interaction with **Orchestra**, an autonomous task executor powered by Claude Code CLI.
