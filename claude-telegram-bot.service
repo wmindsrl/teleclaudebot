@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude Code Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+User=marco
+WorkingDirectory=/home/marco/claude-telegram-bot
+ExecStart=/home/marco/claude-telegram-bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=10
+EnvironmentFile=/home/marco/claude-telegram-bot/.env
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,40 @@
+# Environment
+.env
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+
+# Audio files
+*.ogg
+*.wav
+
+# Output
+output/
+
+# Claude Code local settings (keep commands/)
+.claude/settings.local.json
+
+# Runtime state
+.bot.pid
+.bot_heartbeat
+.chat_lock
+.qa_lock
+.active_project
+.watched_projects
+.stopped_projects
+.last_projects/
+.orchestra_*
+qa_state.json
+
+# Project data
+chat_history.md
+
+# Old codebase
+v1/
+
+# Internal docs
+TODO.md
+REWRITE_PLAN.md
+UX_ANALYSIS.md
