@@ -158,6 +158,12 @@ If project has `.claude/commands/deploy.md`:
 - Telegram 4096-char limit; bot splits at 4000
 - Per-user state in memory (lost on restart)
 - Stopped projects tracked in memory (`_stopped_projects`)
+- Startup checks (`startup_checks.py`) validate `claude` CLI and `PROJECTS_BASE_DIR` before polling
+- Project paths validated via `project_utils.resolve_project_dir()` (blocks `..` traversal)
+- Voice messages require Confirm/Cancel before sending to Claude
+- Upload limits via `upload_policy.py` (size + blocked extensions)
+- Graceful shutdown stops all agent subprocesses (`post_shutdown` + `stop_all_instances`)
+- Logs written to `LOG_DIR` (default `./logs`), not `/tmp`
 
 ## Known issues
 

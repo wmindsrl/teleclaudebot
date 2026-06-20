@@ -1,10 +1,11 @@
 #!/bin/bash
 # Watchdog for TeleClaudeBot — checks every 30s, restarts if dead.
+# Do NOT run together with systemd Restart=always (pick one supervisor).
 # Usage: nohup ./watchdog.sh &
 
 BOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PID_FILE="$BOT_DIR/.bot.pid"
-LOG="/tmp/watchdog_bot.log"
+LOG=/tmp/watchdog_bot.log
 VENV="$BOT_DIR/.venv/bin/activate"
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOG"; }

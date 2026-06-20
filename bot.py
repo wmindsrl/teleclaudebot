@@ -28,7 +28,7 @@ from telegram.constants import ParseMode, ChatAction
 
 from config import (
     TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_IDS, PROJECTS_BASE_DIR,
-    WHISPER_LANGUAGE, BOT_DIR, DRAFT_STREAMING_ENABLED, PIPELINE_AUTO_ADVANCE,
+    WHISPER_LANGUAGE, BOT_DIR, LOG_DIR, DRAFT_STREAMING_ENABLED, PIPELINE_AUTO_ADVANCE,
     BUILD_MAX_CHAIN, DAILY_COST_WARN_USD,
 )
 from claude_bridge import (
@@ -36,10 +36,13 @@ from claude_bridge import (
     OnPartialCallback,
 )
 from cursor_bridge import CursorInstance
-from agent_registry import get_chat_instance
+from agent_registry import get_chat_instance, stop_all_instances
 from cost_tracker import record_cost
 from deploy import build_deploy_prompt, has_deploy_skill
 from project_scaffold import scaffold_superpowers
+from project_utils import resolve_project_dir, sanitize_new_project_name
+from startup_checks import run_startup_checks
+from upload_policy import validate_upload
 from pipeline import (
     PHASE_BRAINSTORMING,
     PHASE_BUILDING,
@@ -74,17 +77,29 @@ from pipeline_runner import (
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+_LOG_FILE = LOG_DIR / "bot.log"
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 _file_handler = RotatingFileHandler(
-    "/tmp/bot.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8",
+    _LOG_FILE, maxBytes=5_000_000, backupCount=3, encoding="utf-8",
 )
 _file_handler.setFormatter(logging.Formatter(
     "%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
 logging.getLogger().addHandler(_file_handler)
 log = logging.getLogger("claude-bot")
+
+try:
+    os.chmod(LOG_DIR, 0o700)
+    if _LOG_FILE.exists():
+        os.chmod(_LOG_FILE, 0o600)
+except OSError:
+    pass
+
+run_startup_checks()
 
 # ── PID guard ─────────────────────────────────────────────────────────────────
 
@@ -917,7 +932,7 @@ def _build_status_panel(project_dir: str) -> tuple[str, InlineKeyboardMarkup]:
     rows = []
     if instance and instance.session_id:
         rows.append([
-            InlineKeyboardButton("⏹ Ferma Claude", callback_data=f"ctl:stop:{project_dir}"),
+            InlineKeyboardButton("⏹ Ferma Claude", callback_data="ctl:stop"),
             InlineKeyboardButton("🔄 Restart", callback_data="ctl:restart"),
         ])
     else:
@@ -942,7 +957,12 @@ def _build_status_panel(project_dir: str) -> tuple[str, InlineKeyboardMarkup]:
             pname = Path(pd).name
             s_emoji = {"idle": "🟢", "working": "⚙️", "starting": "🔄"}.get(inst.status, "🔵")
             lines.append(f"{s_emoji} {pname}")
-            rows.append([InlineKeyboardButton(f"⏹ Ferma {pname}", callback_data=f"ctl:stop:{pd}")])
+            rows.append([
+                InlineKeyboardButton(
+                    f"⏹ Ferma {pname}",
+                    callback_data=f"ctl:stop:{pname}",
+                ),
+            ])
 
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -1214,9 +1234,9 @@ async def handle_project_callback(update: Update, context: ContextTypes.DEFAULT_
         return
 
     name = query.data.split(":", 1)[1]
-    target = PROJECTS_BASE_DIR / name
+    target = resolve_project_dir(name, PROJECTS_BASE_DIR)
 
-    if not target.is_dir():
+    if target is None:
         await query.edit_message_text(f"Progetto non trovato: {name}")
         return
 
@@ -1279,8 +1299,14 @@ async def handle_control_callback(update: Update, context: ContextTypes.DEFAULT_
         await _send_claude_response(context.bot, chat_id, events, instance)
 
     elif action == "stop":
-        # Support ctl:stop:<project_dir> for cross-project stops
-        target_dir = parts[2] if len(parts) > 2 else project_dir
+        if len(parts) > 2:
+            resolved = resolve_project_dir(parts[2], PROJECTS_BASE_DIR)
+            if resolved is None:
+                await query.edit_message_text(f"Progetto non trovato: {parts[2]}")
+                return
+            target_dir = str(resolved)
+        else:
+            target_dir = project_dir
         mark_project_stopped(target_dir)
         instance = _get_instance(target_dir)
         if instance and instance.session_id:
@@ -1412,12 +1438,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     state = get_state(chat_id)
 
+    state.pop("pending_voice", None)
+
     # Handle new project creation flow
     if state.get("creating_project"):
         state.pop("creating_project")
-        name = text.strip().replace("/", "_").replace(" ", "_")
+        name = sanitize_new_project_name(text)
         if not name:
-            await update.message.reply_text("Nome non valido.")
+            await update.message.reply_text("Nome non valido. Usa solo lettere, numeri, trattini e underscore.")
             return
         target = PROJECTS_BASE_DIR / name
         if target.exists():
@@ -1487,23 +1515,31 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ Trascrizione fallita")
             return
 
+        state["pending_voice"] = {
+            "transcript": transcript,
+            "project_dir": state["project_dir"],
+        }
+
+        preview = escape_md(transcript)
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Conferma", callback_data="voice:confirm"),
+            InlineKeyboardButton("❌ Annulla", callback_data="voice:cancel"),
+        ]])
         try:
             await update.message.reply_text(
-                f"🎤 _{escape_md(transcript)}_",
+                f"🎤 _{preview}_\n\nConfermi l'invio a Claude?",
                 parse_mode=ParseMode.MARKDOWN,
+                reply_markup=keyboard,
             )
         except Exception:
-            await update.message.reply_text(f"🎤 {transcript}")
-
-        instance = _get_or_create_instance(state["project_dir"])
-        await _send_to_claude(
-            context.bot, chat_id, instance,
-            f"[Messaggio vocale trascritto]: {transcript}",
-        )
+            await update.message.reply_text(
+                f"🎤 {transcript}\n\nConfermi l'invio a Claude?",
+                reply_markup=keyboard,
+            )
 
     except Exception as e:
         log.exception("Error handling voice")
-        await update.message.reply_text(f"❌ Errore voice: {e}")
+        await update.message.reply_text("❌ Errore durante la trascrizione. Riprova.")
     finally:
         Path(tmp_path).unlink(missing_ok=True)
 
@@ -1520,6 +1556,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     project_dir = Path(state["project_dir"])
+    allowed, reason = validate_upload(doc.file_name, doc.file_size)
+    if not allowed:
+        await update.message.reply_text(f"❌ {reason}")
+        return
+
     file = await context.bot.get_file(doc.file_id)
     dest = (project_dir / doc.file_name).resolve()
 
@@ -1537,6 +1578,44 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.bot, update.effective_chat.id, instance,
             f"L'utente ha caricato il file: {dest.name}",
         )
+
+
+async def handle_voice_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    chat_id = query.message.chat.id
+    if chat_id not in ALLOWED_CHAT_IDS:
+        return
+
+    action = query.data.split(":", 1)[1]
+    state = get_state(chat_id)
+    pending = state.pop("pending_voice", None)
+    if not pending:
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await query.message.reply_text("Nessuna trascrizione in attesa.")
+        return
+
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    if action == "cancel":
+        await query.message.reply_text("❌ Messaggio vocale annullato.")
+        return
+
+    transcript = pending["transcript"]
+    project_dir = pending["project_dir"]
+    instance = _get_or_create_instance(project_dir)
+    await query.message.reply_text(f"🎤 Invio a Claude: {transcript[:200]}")
+    await _send_to_claude(
+        context.bot, chat_id, instance,
+        f"[Messaggio vocale trascritto]: {transcript}",
+    )
 
 
 # ── Error handler ─────────────────────────────────────────────────────────────
@@ -1559,13 +1638,24 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(
                 chat_id=chat_id,
-                text=f"⚠️ Errore: {type(error).__name__}: {str(error)[:200]}",
+                text="⚠️ Errore interno del bot. Controlla i log.",
             )
         except Exception:
             pass
 
 
+def _shutdown_agents() -> None:
+    """Stop all Claude/Cursor subprocesses on bot exit."""
+    stop_all_instances()
+    for inst in claude_instances.values():
+        inst.stop()
+    log.info("All agent instances stopped")
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
+
+async def post_shutdown(_application: Application):
+    _shutdown_agents()
 
 async def post_init(application: Application):
     commands = [
@@ -1602,6 +1692,7 @@ def main():
         Application.builder()
         .token(TELEGRAM_BOT_TOKEN)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .concurrent_updates(True)
         .connect_timeout(10.0)
         .read_timeout(30.0)
@@ -1636,6 +1727,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_button_callback, pattern=r"^btn:"))
     app.add_handler(CallbackQueryHandler(handle_todos_callback, pattern=r"^todos_"))
     app.add_handler(CallbackQueryHandler(handle_pipeline_callback, pattern=r"^pipeline:"))
+    app.add_handler(CallbackQueryHandler(handle_voice_callback, pattern=r"^voice:"))
     app.add_handler(CallbackQueryHandler(handle_newproject_callback, pattern=r"^newproj:"))
 
     # Error handler

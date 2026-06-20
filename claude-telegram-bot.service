@@ -4,12 +4,15 @@ After=network.target
 
 [Service]
 Type=simple
+# Customize User and paths for your host:
 User=marco
 WorkingDirectory=/home/marco/claude-telegram-bot
 ExecStart=/home/marco/claude-telegram-bot/.venv/bin/python bot.py
 Restart=always
 RestartSec=10
 EnvironmentFile=/home/marco/claude-telegram-bot/.env
+# Ensure claude (and optional agent) are on PATH for the service user:
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/home/marco/.local/bin
 
 [Install]
 WantedBy=multi-user.target

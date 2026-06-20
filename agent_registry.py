@@ -29,3 +29,9 @@ def get_builder_backend(project_dir: str) -> ClaudeInstance | CursorInstance:
 
 def get_chat_instance(project_dir: str) -> ClaudeInstance:
     return get_claude_instance(project_dir, role="default")
+
+
+def stop_all_instances() -> None:
+    """Stop all active Claude/Cursor subprocesses."""
+    for inst in list(_instances.values()):
+        inst.stop()

@@ -74,6 +74,19 @@ cp .env.example .env
 | `CURSOR_MODEL` | Composer model for builds (default: `composer-2.5`) | No |
 | `PIPELINE_AUTO_ADVANCE` | Auto-advance after spec/plan approval (default: `false`) | No |
 | `BUILD_MAX_CHAIN` | Max tasks per `/build all` (default: `50`) | No |
+| `LOG_DIR` | Log directory (default: `./logs`) | No |
+| `MAX_UPLOAD_MB` | Max Telegram file upload size in MB (default: `10`) | No |
+
+## Production notes
+
+Before going live on a real host:
+
+1. Run on a **dedicated VM/user** — authorized Telegram chats can execute code in `PROJECTS_BASE_DIR` via Claude (`bypassPermissions`).
+2. Customize `claude-telegram-bot.service` (user, paths, `PATH` for `claude` / `agent`).
+3. Use **systemd OR `watchdog.sh`**, not both.
+4. Startup checks verify `claude` CLI and writable `PROJECTS_BASE_DIR` before polling.
+5. Voice messages require **Confirm/Cancel** before being sent to Claude.
+6. Project names and file uploads are validated (path traversal blocked, upload size/type limits).
 
 ## Usage
 

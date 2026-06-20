@@ -36,4 +36,7 @@ PIPELINE_AUTO_ADVANCE = os.environ.get("PIPELINE_AUTO_ADVANCE", "false").lower()
 BUILD_MAX_CHAIN = int(os.environ.get("BUILD_MAX_CHAIN", "50"))
 
 BOT_DIR = Path(__file__).parent
+LOG_DIR = Path(os.environ.get("LOG_DIR", str(BOT_DIR / "logs")))
+MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "10"))
+MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
 ADMIN_CHAT_ID = next(iter(ALLOWED_CHAT_IDS))
