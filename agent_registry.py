@@ -20,5 +20,12 @@ def get_builder_instance(project_dir: str) -> CursorInstance:
     return _instances[key]  # type: ignore[return-value]
 
 
+def get_builder_backend(project_dir: str) -> ClaudeInstance | CursorInstance:
+    """Return Cursor Composer if available, otherwise Claude with builder role."""
+    if CursorInstance.is_available():
+        return get_builder_instance(project_dir)
+    return get_claude_instance(project_dir, role="builder")
+
+
 def get_chat_instance(project_dir: str) -> ClaudeInstance:
     return get_claude_instance(project_dir, role="default")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from agent_registry import get_builder_instance, get_claude_instance
+from agent_registry import get_builder_backend, get_claude_instance
 from claude_bridge import ClaudeInstance, extract_text_from_events
 from cursor_bridge import CursorInstance
 from pipeline import (
@@ -146,8 +146,8 @@ def reviewer_for_state(project_dir: str) -> ClaudeInstance:
     return get_claude_instance(project_dir, role="reviewer")
 
 
-def builder_for_state(project_dir: str) -> CursorInstance:
-    return get_builder_instance(project_dir)
+def builder_for_state(project_dir: str) -> ClaudeInstance | CursorInstance:
+    return get_builder_backend(project_dir)
 
 
 def brainstorm_prompt(idea: str) -> str:

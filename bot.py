@@ -29,7 +29,7 @@ from telegram.constants import ParseMode, ChatAction
 from config import (
     TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_IDS, PROJECTS_BASE_DIR,
     WHISPER_LANGUAGE, BOT_DIR, DRAFT_STREAMING_ENABLED, PIPELINE_AUTO_ADVANCE,
-    BUILD_MAX_CHAIN,
+    BUILD_MAX_CHAIN, DAILY_COST_WARN_USD,
 )
 from claude_bridge import (
     ClaudeInstance, extract_text_from_events, extract_buttons, extract_task_markers,
@@ -37,6 +37,9 @@ from claude_bridge import (
 )
 from cursor_bridge import CursorInstance
 from agent_registry import get_chat_instance
+from cost_tracker import record_cost
+from deploy import build_deploy_prompt, has_deploy_skill
+from project_scaffold import scaffold_superpowers
 from pipeline import (
     PHASE_BRAINSTORMING,
     PHASE_BUILDING,
@@ -334,6 +337,43 @@ async def _claude_call_with_stream(
         await typing.stop()
 
 
+async def _track_agent_cost(
+    bot, chat_id: int, instance: ClaudeInstance | CursorInstance, cost_before: float,
+) -> None:
+    """Record Claude API cost and send a daily warning if threshold exceeded."""
+    if not isinstance(instance, ClaudeInstance):
+        return
+    delta = instance.total_cost_usd - cost_before
+    if delta <= 0:
+        return
+    daily_total, should_warn = record_cost(delta)
+    if should_warn:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"⚠️ Costo giornaliero API: ${daily_total:.2f} "
+                f"(soglia ${DAILY_COST_WARN_USD:.2f})"
+            ),
+        )
+
+
+async def _invoke_claude_session(
+    bot,
+    chat_id: int,
+    instance: ClaudeInstance,
+    call: Callable[..., Awaitable[list[dict]]],
+    *,
+    send_response: bool = True,
+) -> list[dict]:
+    """Run start/restart with streaming, cost tracking, and optional response delivery."""
+    cost_before = instance.total_cost_usd
+    events = await _claude_call_with_stream(bot, chat_id, call)
+    await _track_agent_cost(bot, chat_id, instance, cost_before)
+    if send_response:
+        await _send_claude_response(bot, chat_id, events, instance)
+    return events
+
+
 async def _send_to_agent(
     bot,
     chat_id: int,
@@ -344,6 +384,7 @@ async def _send_to_agent(
 ) -> list[dict]:
     """Send a message to an agent backend with draft streaming."""
     mark_project_started(instance.project_dir)
+    cost_before = instance.total_cost_usd if isinstance(instance, ClaudeInstance) else 0.0
 
     async def run(*, on_partial: OnPartialCallback | None = None) -> list[dict]:
         if auto_start and isinstance(instance, ClaudeInstance):
@@ -352,6 +393,7 @@ async def _send_to_agent(
         return await instance.send_message(text, on_partial=on_partial)
 
     events = await _claude_call_with_stream(bot, chat_id, run)
+    await _track_agent_cost(bot, chat_id, instance, cost_before)
     await _send_agent_response(bot, chat_id, events, instance)
     return events
 
@@ -441,7 +483,7 @@ async def _pipeline_approve_plan(bot, chat_id: int, project_dir: str) -> None:
     state = approve_plan(state, project_dir)
     await bot.send_message(
         chat_id=chat_id,
-        text=f"🔨 Build con Composer. Task 0/{state.build_total}",
+        text=f"🔨 Build avviato. Task 0/{state.build_total}",
         reply_markup=_pipeline_action_keyboard_for_project(state, project_dir),
     )
     if PIPELINE_AUTO_ADVANCE:
@@ -468,12 +510,11 @@ async def _pipeline_build_step(
         return False, done_before, total
 
     builder = builder_for_state(project_dir)
-    if not CursorInstance.is_available():
+    if isinstance(builder, ClaudeInstance) and not CursorInstance.is_available():
         await bot.send_message(
             chat_id=chat_id,
-            text="⚠️ Cursor CLI (`agent`) non trovato. Installa da cursor.com/docs/cli/headless",
+            text="ℹ️ Cursor CLI non disponibile — build con Claude (ruolo builder).",
         )
-        return False, done_before, total
 
     prompt = start_build_prompt(state)
     events = await _send_to_agent(bot, chat_id, builder, prompt, auto_start=False)
@@ -771,7 +812,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🤖 *TeleClaudeBot v2*\n\n"
         "Seleziona un progetto con /projects, poi scrivi messaggi "
         "per comunicare con Claude.\n\n"
-        "Comandi: /projects /status /todos /mode /restart\n"
+        "Comandi: /projects /status /todos /mode /restart /deploy\n"
         "Pipeline: /idea /pipeline /plan /build /review"
     )
     await safe_reply(update.message, text, reply_markup=_main_keyboard())
@@ -870,6 +911,9 @@ def _build_status_panel(project_dir: str) -> tuple[str, InlineKeyboardMarkup]:
     if pipeline.is_active():
         lines.append(f"🔄 Pipeline: {pipeline.phase} ({pipeline.feature})")
 
+    if has_deploy_skill(project_dir):
+        lines.append("🚀 Deploy skill disponibile")
+
     rows = []
     if instance and instance.session_id:
         rows.append([
@@ -884,6 +928,9 @@ def _build_status_panel(project_dir: str) -> tuple[str, InlineKeyboardMarkup]:
         rows.append([InlineKeyboardButton("👤 Switch to Manual", callback_data="ctl:mode_manual")])
     else:
         rows.append([InlineKeyboardButton("🤖 Switch to Auto", callback_data="ctl:mode_auto")])
+
+    if has_deploy_skill(project_dir):
+        rows.append([InlineKeyboardButton("🚀 Deploy", callback_data="ctl:deploy")])
 
     other_active = [
         (pd, inst) for pd, inst in claude_instances.items()
@@ -962,10 +1009,30 @@ async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     instance = _get_or_create_instance(project_dir)
     await update.message.reply_text("🔄 Riavvio Claude...")
 
-    events = await _claude_call_with_stream(
-        context.bot, update.effective_chat.id, instance.restart)
-    await _send_claude_response(
-        context.bot, update.effective_chat.id, events, instance)
+    await _invoke_claude_session(
+        context.bot, update.effective_chat.id, instance, instance.restart,
+    )
+
+
+@authorized
+async def cmd_deploy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    if not _project_selected(state):
+        await _show_project_list(update.message, chat_id)
+        return
+
+    project_dir = state["project_dir"]
+    if not has_deploy_skill(project_dir):
+        await update.message.reply_text(
+            "Nessuno skill deploy trovato.\n"
+            "Crea `.claude/commands/deploy.md` nel progetto per abilitare il deploy."
+        )
+        return
+
+    await update.message.reply_text("🚀 Avvio deploy...")
+    instance = _get_or_create_instance(project_dir)
+    await _send_to_claude(context.bot, chat_id, instance, build_deploy_prompt())
 
 
 @authorized
@@ -1173,9 +1240,7 @@ async def handle_project_callback(update: Update, context: ContextTypes.DEFAULT_
     await query.message.reply_text(f"Progetto: {name}", reply_markup=_main_keyboard())
 
     if needs_start:
-        events = await _claude_call_with_stream(
-            context.bot, chat_id, instance.start)
-        await _send_claude_response(context.bot, chat_id, events, instance)
+        await _invoke_claude_session(context.bot, chat_id, instance, instance.start)
 
 
 async def handle_control_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1203,8 +1268,9 @@ async def handle_control_callback(update: Update, context: ContextTypes.DEFAULT_
             return
         mark_project_started(project_dir)
         instance = _get_or_create_instance(project_dir)
-        events = await _claude_call_with_stream(
-            context.bot, chat_id, instance.start)
+        events = await _invoke_claude_session(
+            context.bot, chat_id, instance, instance.start, send_response=False,
+        )
         text, keyboard = _build_status_panel(project_dir)
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
@@ -1227,14 +1293,25 @@ async def handle_control_callback(update: Update, context: ContextTypes.DEFAULT_
     elif action == "restart":
         mark_project_started(project_dir)
         instance = _get_or_create_instance(project_dir)
-        events = await _claude_call_with_stream(
-            context.bot, chat_id, instance.restart)
+        events = await _invoke_claude_session(
+            context.bot, chat_id, instance, instance.restart, send_response=False,
+        )
         text, keyboard = _build_status_panel(project_dir)
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         except Exception:
             await query.edit_message_text(text, reply_markup=keyboard)
         await _send_claude_response(context.bot, chat_id, events, instance)
+
+    elif action == "deploy":
+        if not has_deploy_skill(project_dir):
+            await query.edit_message_text(
+                "Nessuno skill deploy.\nCrea `.claude/commands/deploy.md` nel progetto."
+            )
+            return
+        await query.edit_message_text("🚀 Avvio deploy...")
+        instance = _get_or_create_instance(project_dir)
+        await _send_to_claude(context.bot, chat_id, instance, build_deploy_prompt())
 
     elif action == "mode_auto":
         instance = _get_or_create_instance(project_dir)
@@ -1347,6 +1424,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"Esiste già un progetto '{name}'.")
         else:
             target.mkdir(parents=True)
+            scaffold_superpowers(target)
             await update.message.reply_text(f"✅ Progetto '{name}' creato.")
         await _show_project_list(update.message, chat_id)
         return
@@ -1502,6 +1580,7 @@ async def post_init(application: Application):
         BotCommand("plan", "Genera piano"),
         BotCommand("build", "Esegui task (Composer)"),
         BotCommand("review", "Code review"),
+        BotCommand("deploy", "Deploy progetto"),
     ]
     await application.bot.set_my_commands(commands)
 
@@ -1544,6 +1623,7 @@ def main():
     app.add_handler(CommandHandler("plan", cmd_plan))
     app.add_handler(CommandHandler("build", cmd_build))
     app.add_handler(CommandHandler("review", cmd_review))
+    app.add_handler(CommandHandler("deploy", cmd_deploy))
 
     # Messages
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
