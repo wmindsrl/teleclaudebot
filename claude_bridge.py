@@ -1,7 +1,6 @@
 """Claude Code process manager — bridges Telegram to a persistent Claude session."""
 
 import asyncio
-import collections
 import json
 import logging
 import subprocess
@@ -114,7 +113,6 @@ class ClaudeInstance:
         self.mode: str = self._read_mode()
         self._active_proc: subprocess.Popen | None = None
         self._lock = asyncio.Lock()
-        self._queue: collections.deque[str] = collections.deque()
 
     def _read_mode(self) -> str:
         mode_path = Path(self.project_dir) / ".orchestra_mode"
@@ -152,11 +150,6 @@ class ClaudeInstance:
     def is_busy(self) -> bool:
         """True if Claude is currently processing a message."""
         return self._lock.locked()
-
-    @property
-    def queued_count(self) -> int:
-        """Number of messages waiting in queue."""
-        return len(self._queue)
 
     async def send_message(self, text: str) -> list[dict]:
         """Send a message to Claude and collect all response events.

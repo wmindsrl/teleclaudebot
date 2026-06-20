@@ -2,9 +2,7 @@
 """TeleClaudeBot v2 — Thin Telegram bridge to persistent Claude Code sessions."""
 
 import asyncio
-import collections
 import functools
-import json
 import logging
 import os
 import re
@@ -29,7 +27,7 @@ from telegram.constants import ParseMode, ChatAction
 
 from config import (
     TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_IDS, PROJECTS_BASE_DIR,
-    WHISPER_LANGUAGE, BOT_DIR, ADMIN_CHAT_ID,
+    WHISPER_LANGUAGE, BOT_DIR,
 )
 from claude_bridge import (
     ClaudeInstance, extract_text_from_events, extract_buttons, extract_task_markers,
@@ -80,63 +78,20 @@ _LAST_PROJECT_DIR = BOT_DIR / ".last_projects"
 
 user_state: dict[int, dict] = {}
 
-# Messages from non-active projects, buffered until user switches to that project
-# key: (chat_id, project_dir) → list of (text, buttons_list)
-_buffered_messages: dict[tuple, list] = collections.defaultdict(list)
-
-# Projects where Claude was intentionally stopped — persisted in BOT_DIR
-_STOPPED_PROJECTS_FILE = BOT_DIR / ".stopped_projects"
-
-
-def _load_stopped_projects() -> set[str]:
-    try:
-        if _STOPPED_PROJECTS_FILE.exists():
-            return {
-                line.strip() for line in
-                _STOPPED_PROJECTS_FILE.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            }
-    except (OSError, UnicodeDecodeError):
-        pass
-    return set()
-
-
-def _save_stopped_projects() -> None:
-    try:
-        _STOPPED_PROJECTS_FILE.write_text(
-            "\n".join(sorted(_stopped_projects)) + "\n",
-            encoding="utf-8",
-        )
-    except OSError as e:
-        log.warning("Could not save stopped projects: %s", e)
+# Projects where Claude was intentionally stopped (in-memory only)
+_stopped_projects: set[str] = set()
 
 
 def mark_project_stopped(project_dir: str) -> None:
     _stopped_projects.add(project_dir)
-    _save_stopped_projects()
 
 
 def mark_project_started(project_dir: str) -> None:
     _stopped_projects.discard(project_dir)
-    _save_stopped_projects()
 
 
 def is_project_stopped(project_dir: str) -> bool:
     return project_dir in _stopped_projects
-
-
-_stopped_projects = _load_stopped_projects()
-
-
-def _load_last_project(chat_id: int) -> str:
-    f = _LAST_PROJECT_DIR / f".last_project_{chat_id}"
-    try:
-        saved = f.read_text(encoding="utf-8").strip()
-        if saved and Path(saved).is_dir():
-            return saved
-    except (OSError, UnicodeDecodeError):
-        pass
-    return str(PROJECTS_BASE_DIR)
 
 
 def _save_last_project(chat_id: int, project_dir: str) -> None:
@@ -165,140 +120,6 @@ def _get_or_create_instance(project_dir: str) -> ClaudeInstance:
     if project_dir not in claude_instances:
         claude_instances[project_dir] = ClaudeInstance(project_dir)
     return claude_instances[project_dir]
-
-
-# ── Auto-task loop ────────────────────────────────────────────────────────────
-
-_HUMAN_VALIDATION_KEYWORDS = (
-    "validazione umana", "controllo umano", "test umano",
-    "human validation", "manual test",
-)
-_AUTO_TASK_INTERVAL = 300  # fallback check interval (5 min) — active chaining is immediate
-
-
-def _get_executable_todos(project_dir: str) -> list[dict]:
-    """Return pending TODOs that don't require human validation."""
-    data = _parse_todo_items(project_dir)
-    if not data:
-        return []
-    return [
-        t for t in data["pending"]
-        if not any(kw in t["text"].lower() for kw in _HUMAN_VALIDATION_KEYWORDS)
-    ]
-
-
-def _response_has_question(events: list[dict]) -> bool:
-    """Return True if Claude's response contains BUTTONS: (i.e. Claude is asking user something)."""
-    text = extract_text_from_events(events)
-    _, buttons = extract_buttons(text)
-    return bool(buttons)
-
-
-async def _run_auto_task_loop(bot, chat_id: int, state: dict, instance) -> None:
-    """Execute tasks continuously in AUTO mode until no tasks remain or Claude asks a question."""
-    _EXEC_PROMPT = (
-        "Check TODO.md and execute the next pending task. "
-        "Skip any tasks that require human validation, manual testing, or user input. "
-        "When done, mark it with [x] and briefly report what you did."
-    )
-    while True:
-        if instance.is_busy:
-            break
-        todos = _get_executable_todos(instance.project_dir)
-        if not todos:
-            break
-        log.info("[autotask] Auto-chaining next task for %s", Path(instance.project_dir).name)
-        events = await instance.send_message(_EXEC_PROMPT)
-        await _send_claude_response(bot, chat_id, events, instance)
-        # Stop on error/empty responses (API overloaded, rate limit, etc.)
-        if any(e.get("type") == "_error" for e in events):
-            log.warning("[autotask] Error response, stopping auto-chain for %s",
-                        Path(instance.project_dir).name)
-            break
-        # If Claude asked a question, stop chaining — user must reply first
-        if _response_has_question(events):
-            log.info("[autotask] Claude asked a question, pausing auto-chain")
-            break
-
-
-async def _auto_task_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Fallback periodic job: trigger auto-chain if there are pending tasks and Claude is idle."""
-    for chat_id in ALLOWED_CHAT_IDS:
-        state = get_state(chat_id)
-        if not _project_selected(state):
-            continue
-
-        project_dir = state["project_dir"]
-
-        if is_project_stopped(project_dir):
-            continue
-
-        instance = claude_instances.get(project_dir)
-        if not instance or instance.is_busy:
-            continue
-
-        if state.get("autotask_awaiting_confirm"):
-            continue
-
-        if not _get_executable_todos(project_dir):
-            continue
-
-        if instance.mode == "auto":
-            log.info("[autotask] Fallback check: starting auto-chain for %s", Path(project_dir).name)
-            await _run_auto_task_loop(context.bot, chat_id, state, instance)
-        # manual mode: do nothing — user must explicitly trigger via button
-
-
-async def handle_autotask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle manual mode task approval buttons."""
-    query = update.callback_query
-    await query.answer()
-
-    chat_id = query.message.chat.id
-    if chat_id not in ALLOWED_CHAT_IDS:
-        return
-
-    state = get_state(chat_id)
-    state["autotask_awaiting_confirm"] = False
-    action = query.data.split(":")[1]
-
-    if action == "pause":
-        await query.edit_message_text("⏸️ In pausa.")
-        return
-
-    # action == "continue" — user approved next task
-    await query.edit_message_text("▶️ Procedo...")
-    if not _project_selected(state):
-        return
-
-    project_dir = state["project_dir"]
-    instance = _get_or_create_instance(project_dir)
-    todos = _get_executable_todos(project_dir)
-    if not todos:
-        await context.bot.send_message(chat_id=chat_id, text="✅ Nessun task rimasto.")
-        return
-
-    prompt = (
-        "Execute the next pending task from TODO.md. "
-        "Skip tasks requiring human validation. Mark it done when complete."
-    )
-    events = await instance.send_message(prompt)
-    await _send_claude_response(context.bot, chat_id, events, instance)
-
-    # After task: ask for next approval if more tasks remain
-    remaining = _get_executable_todos(project_dir)
-    if remaining:
-        state["autotask_awaiting_confirm"] = True
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"✅ Fatto. Procedo con il prossimo? ({len(remaining)} rimasti)",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("▶️ Sì, procedi", callback_data="autotask:continue"),
-                InlineKeyboardButton("⏸️ Pausa", callback_data="autotask:pause"),
-            ]]),
-        )
-    else:
-        await context.bot.send_message(chat_id=chat_id, text="✅ Tutti i task completati!")
 
 
 # ── Persistent keyboard ──────────────────────────────────────────────────────
@@ -365,6 +186,63 @@ async def _send_long_message(bot, chat_id: int, text: str, **kwargs):
             await bot.send_message(chat_id=chat_id, text=chunk, **chunk_kwargs)
         except Exception:
             await bot.send_message(chat_id=chat_id, text=chunk)
+
+
+class TypingIndicator:
+    """Keep Telegram's typing status alive while Claude works (~5s TTL)."""
+
+    def __init__(self, bot, chat_id: int):
+        self.bot = bot
+        self.chat_id = chat_id
+        self._task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        await self._send()
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        if not self._task:
+            return
+        self._task.cancel()
+        try:
+            await self._task
+        except asyncio.CancelledError:
+            pass
+        self._task = None
+
+    async def _send(self) -> None:
+        try:
+            await self.bot.send_chat_action(self.chat_id, ChatAction.TYPING)
+        except Exception:
+            pass
+
+    async def _loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(4)
+                await self._send()
+        except asyncio.CancelledError:
+            pass
+
+
+async def _ensure_session(instance: ClaudeInstance) -> None:
+    if not instance.session_id and not instance.is_busy:
+        await instance.start()
+
+
+async def _send_to_claude(
+    bot, chat_id: int, instance: ClaudeInstance, text: str,
+) -> None:
+    """Send a message to Claude with a typing indicator, then deliver the response."""
+    mark_project_started(instance.project_dir)
+    await _ensure_session(instance)
+    typing = TypingIndicator(bot, chat_id)
+    await typing.start()
+    try:
+        events = await instance.send_message(text)
+    finally:
+        await typing.stop()
+    await _send_claude_response(bot, chat_id, events, instance)
 
 
 # ── Voice ─────────────────────────────────────────────────────────────────────
@@ -488,33 +366,12 @@ async def _deliver_message(bot, chat_id: int, text: str, buttons: list[str]) -> 
         await _send_long_message(bot, chat_id, text)
 
 
-async def _flush_buffered_messages(bot, chat_id: int, project_dir: str) -> None:
-    """Deliver any buffered messages for a project when the user switches to it."""
-    key = (chat_id, project_dir)
-    messages = _buffered_messages.pop(key, [])
-    if not messages:
-        return
-    project_name = Path(project_dir).name
-    await bot.send_message(
-        chat_id=chat_id,
-        text=f"📬 {len(messages)} messaggio/i in attesa da *{project_name}*:",
-        parse_mode=ParseMode.MARKDOWN,
-    )
-    for text, buttons in messages:
-        await _deliver_message(bot, chat_id, text, buttons)
-
-
 async def _send_claude_response(bot, chat_id: int, events: list[dict], instance: ClaudeInstance):
-    """Parse Claude events and send response to Telegram.
-
-    If the instance's project is not the user's active project, the message is
-    buffered and delivered the next time the user switches to that project.
-    """
+    """Parse Claude events and send response to Telegram."""
     text = extract_text_from_events(events)
     if not text:
         return
 
-    # Extract task markers
     task_start, task_done = extract_task_markers(text)
     if task_start:
         instance.current_task = task_start
@@ -523,14 +380,10 @@ async def _send_claude_response(bot, chat_id: int, events: list[dict], instance:
 
     clean_text, buttons = extract_buttons(text)
 
-    # Filter: only deliver if this instance is the user's active project
     state = get_state(chat_id)
     if state.get("project_dir") != instance.project_dir:
-        _buffered_messages[(chat_id, instance.project_dir)].append((clean_text, buttons))
-        log.info("[filter] Buffered message from %s (active: %s)",
-                 Path(instance.project_dir).name,
-                 Path(state.get("project_dir", "")).name)
-        return
+        project_name = Path(instance.project_dir).name
+        clean_text = f"📂 {project_name}:\n\n{clean_text}"
 
     await _deliver_message(bot, chat_id, clean_text, buttons)
 
@@ -730,7 +583,12 @@ async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     instance = _get_or_create_instance(project_dir)
     await update.message.reply_text("🔄 Riavvio Claude...")
 
-    events = await instance.restart()
+    typing = TypingIndicator(context.bot, update.effective_chat.id)
+    await typing.start()
+    try:
+        events = await instance.restart()
+    finally:
+        await typing.stop()
     await _send_claude_response(
         context.bot, update.effective_chat.id, events, instance)
 
@@ -772,10 +630,6 @@ async def handle_project_callback(update: Update, context: ContextTypes.DEFAULT_
     state["project_dir"] = str(target)
     _save_last_project(chat_id, str(target))
 
-    # Deliver any messages that arrived while user was on another project
-    await _flush_buffered_messages(context.bot, chat_id, str(target))
-
-    # Show unified status panel; only auto-start if not intentionally stopped
     instance = _get_instance(str(target))
     needs_start = (
         not (instance and instance.session_id)
@@ -792,7 +646,12 @@ async def handle_project_callback(update: Update, context: ContextTypes.DEFAULT_
     await query.message.reply_text(f"Progetto: {name}", reply_markup=_main_keyboard())
 
     if needs_start:
-        events = await instance.start()
+        typing = TypingIndicator(context.bot, chat_id)
+        await typing.start()
+        try:
+            events = await instance.start()
+        finally:
+            await typing.stop()
         await _send_claude_response(context.bot, chat_id, events, instance)
 
 
@@ -821,8 +680,17 @@ async def handle_control_callback(update: Update, context: ContextTypes.DEFAULT_
             return
         mark_project_started(project_dir)
         instance = _get_or_create_instance(project_dir)
-        await query.edit_message_text("▶️ Avvio Claude...")
-        events = await instance.start()
+        typing = TypingIndicator(context.bot, chat_id)
+        await typing.start()
+        try:
+            events = await instance.start()
+        finally:
+            await typing.stop()
+        text, keyboard = _build_status_panel(project_dir)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+        except Exception:
+            await query.edit_message_text(text, reply_markup=keyboard)
         await _send_claude_response(context.bot, chat_id, events, instance)
 
     elif action == "stop":
@@ -840,8 +708,17 @@ async def handle_control_callback(update: Update, context: ContextTypes.DEFAULT_
     elif action == "restart":
         mark_project_started(project_dir)
         instance = _get_or_create_instance(project_dir)
-        await query.edit_message_text("🔄 Riavvio Claude...")
-        events = await instance.restart()
+        typing = TypingIndicator(context.bot, chat_id)
+        await typing.start()
+        try:
+            events = await instance.restart()
+        finally:
+            await typing.stop()
+        text, keyboard = _build_status_panel(project_dir)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+        except Exception:
+            await query.edit_message_text(text, reply_markup=keyboard)
         await _send_claude_response(context.bot, chat_id, events, instance)
 
     elif action == "mode_auto":
@@ -887,23 +764,7 @@ async def handle_button_callback(update: Update, context: ContextTypes.DEFAULT_T
     # Send choice to Claude
     project_dir = state["project_dir"]
     instance = _get_or_create_instance(project_dir)
-    if instance.is_busy:
-        status_msg = await context.bot.send_message(
-            chat_id=chat_id, text="✓ In coda, Claude sta lavorando...")
-    else:
-        status_msg = await context.bot.send_message(chat_id=chat_id, text="⏳ Elaboro...")
-    events = await instance.send_message(label)
-    try:
-        await status_msg.delete()
-    except Exception:
-        pass
-    await _send_claude_response(context.bot, chat_id, events, instance)
-
-    # In AUTO mode: if Claude didn't ask another question, start executing any pending tasks
-    if instance.mode == "auto" and not _response_has_question(events):
-        todos = _get_executable_todos(project_dir)
-        if todos:
-            await _run_auto_task_loop(context.bot, chat_id, state, instance)
+    await _send_to_claude(context.bot, chat_id, instance, label)
 
 
 async def handle_todos_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -986,18 +847,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not _project_selected(state):
             await _show_project_list(update.message, chat_id)
             return
-        project_dir = state["project_dir"]
-        mark_project_started(project_dir)
-        instance = _get_or_create_instance(project_dir)
-        if not instance.session_id and not instance.is_busy:
-            await instance.start()
-        status_msg = await update.message.reply_text("📝 Avvio raccolta TODO...")
-        events = await instance.send_message("/todo")
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-        await _send_claude_response(context.bot, chat_id, events, instance)
+        instance = _get_or_create_instance(state["project_dir"])
+        await _send_to_claude(context.bot, chat_id, instance, "/todo")
         return
 
     # Force project selection
@@ -1005,45 +856,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _show_project_list(update.message, chat_id)
         return
 
-    # Send to Claude
-    project_dir = state["project_dir"]
-    mark_project_started(project_dir)
-    instance = _get_or_create_instance(project_dir)
-
-    # Show typing indicator with queue awareness
-    if instance.is_busy:
-        q = instance.queued_count
-        queue_info = f" (+{q} in coda)" if q else ""
-        status_msg = await update.message.reply_text(
-            f"✓ Ricevuto — Claude sta lavorando, in coda{queue_info}...")
-    else:
-        status_msg = await update.message.reply_text("✓ Ricevuto")
-
-    # Auto-start session if needed
-    if not instance.session_id and not instance.is_busy:
-        await status_msg.edit_text("🔄 Avvio Claude...")
-        await instance.start()
-
-    if not instance.is_busy:
-        try:
-            await status_msg.edit_text("⏳ Elaboro...")
-        except Exception:
-            pass
-
-    events = await instance.send_message(text)
-
-    try:
-        await status_msg.delete()
-    except Exception:
-        pass
-
-    await _send_claude_response(context.bot, chat_id, events, instance)
-
-    # In AUTO mode: if Claude didn't ask a question and there are pending tasks, start executing
-    if instance.mode == "auto" and not _response_has_question(events):
-        todos = _get_executable_todos(project_dir)
-        if todos:
-            await _run_auto_task_loop(context.bot, chat_id, state, instance)
+    instance = _get_or_create_instance(state["project_dir"])
+    await _send_to_claude(context.bot, chat_id, instance, text)
 
 
 @authorized
@@ -1056,8 +870,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _show_project_list(update.message, chat_id)
         return
 
-    await update.message.chat.send_action(ChatAction.TYPING)
-
     voice = update.message.voice or update.message.audio
     if not voice:
         return
@@ -1067,48 +879,30 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await file.download_to_drive(tmp_path)
 
     try:
-        project_dir = state["project_dir"]
-        mark_project_started(project_dir)
-
-        status_msg = await update.message.reply_text("🎤 Trascrivo...")
-        transcript = await transcribe_voice(tmp_path)
+        typing = TypingIndicator(context.bot, chat_id)
+        await typing.start()
+        try:
+            transcript = await transcribe_voice(tmp_path)
+        finally:
+            await typing.stop()
 
         if not transcript:
-            await status_msg.edit_text("❌ Trascrizione fallita")
+            await update.message.reply_text("❌ Trascrizione fallita")
             return
 
-        instance = _get_or_create_instance(project_dir)
-
-        if not instance.session_id and not instance.is_busy:
-            await instance.start()
-
-        if instance.is_busy:
-            try:
-                await status_msg.edit_text(
-                    f"🎤 _{escape_md(transcript)}_\n\n✓ In coda, Claude sta lavorando...",
-                    parse_mode=ParseMode.MARKDOWN)
-            except Exception:
-                await status_msg.edit_text(f"🎤 {transcript}\n\n✓ In coda...")
-        else:
-            try:
-                await status_msg.edit_text(f"🎤 _{escape_md(transcript)}_\n\n⏳ Elaboro...",
-                                           parse_mode=ParseMode.MARKDOWN)
-            except Exception:
-                await status_msg.edit_text(f"🎤 {transcript}\n\n⏳ Elaboro...")
-        events = await instance.send_message(f"[Messaggio vocale trascritto]: {transcript}")
-
         try:
-            await status_msg.delete()
+            await update.message.reply_text(
+                f"🎤 _{escape_md(transcript)}_",
+                parse_mode=ParseMode.MARKDOWN,
+            )
         except Exception:
-            pass
+            await update.message.reply_text(f"🎤 {transcript}")
 
-        await _send_claude_response(context.bot, chat_id, events, instance)
-
-        # In AUTO mode: if Claude didn't ask a question and there are pending tasks, start executing
-        if instance.mode == "auto" and not _response_has_question(events):
-            todos = _get_executable_todos(instance.project_dir)
-            if todos:
-                await _run_auto_task_loop(context.bot, chat_id, state, instance)
+        instance = _get_or_create_instance(state["project_dir"])
+        await _send_to_claude(
+            context.bot, chat_id, instance,
+            f"[Messaggio vocale trascritto]: {transcript}",
+        )
 
     except Exception as e:
         log.exception("Error handling voice")
@@ -1142,10 +936,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Notify Claude about the file
     instance = _get_instance(str(project_dir))
     if instance and instance.session_id:
-        events = await instance.send_message(
-            f"L'utente ha caricato il file: {dest.name}")
-        await _send_claude_response(
-            context.bot, update.effective_chat.id, events, instance)
+        await _send_to_claude(
+            context.bot, update.effective_chat.id, instance,
+            f"L'utente ha caricato il file: {dest.name}",
+        )
 
 
 # ── Error handler ─────────────────────────────────────────────────────────────
@@ -1232,11 +1026,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_control_callback, pattern=r"^ctl:"))
     app.add_handler(CallbackQueryHandler(handle_button_callback, pattern=r"^btn:"))
     app.add_handler(CallbackQueryHandler(handle_todos_callback, pattern=r"^todos_"))
-    app.add_handler(CallbackQueryHandler(handle_autotask_callback, pattern=r"^autotask:"))
     app.add_handler(CallbackQueryHandler(handle_newproject_callback, pattern=r"^newproj:"))
-
-    # Auto-task loop
-    app.job_queue.run_repeating(_auto_task_job, interval=_AUTO_TASK_INTERVAL, first=120)
 
     # Error handler
     app.add_error_handler(error_handler)
