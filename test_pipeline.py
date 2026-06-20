@@ -39,5 +39,15 @@ def test_approve_spec_moves_to_planning(tmp_path: Path):
     assert "x.md" in prompt
 
 
+def test_pending_plan_tasks(tmp_path: Path):
+    plan = tmp_path / "plan.md"
+    plan.write_text(
+        "- [x] done\n- [ ] pending\n- [ ] another\n",
+        encoding="utf-8",
+    )
+    assert pipeline.pending_plan_tasks(plan) == 2
+    assert pipeline.count_plan_tasks(plan) == (1, 3)
+
+
 def test_brainstorm_prompt_includes_idea():
     assert "OAuth" in brainstorm_prompt("Add OAuth login")

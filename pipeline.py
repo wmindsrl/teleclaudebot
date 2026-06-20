@@ -138,6 +138,12 @@ def count_plan_tasks(plan_path: str | Path) -> tuple[int, int]:
     return done, pending + done
 
 
+def pending_plan_tasks(plan_path: str | Path) -> int:
+    """Return number of unchecked tasks in a plan file."""
+    done, total = count_plan_tasks(plan_path)
+    return max(0, total - done)
+
+
 def extract_pipeline_markers(text: str) -> dict[str, str | bool]:
     """Parse PIPELINE_* markers from agent output."""
     result: dict[str, str | bool] = {}

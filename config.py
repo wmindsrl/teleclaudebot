@@ -33,6 +33,7 @@ CURSOR_MODEL = os.environ.get("CURSOR_MODEL", "composer-2.5")
 PIPELINE_AUTO_ADVANCE = os.environ.get("PIPELINE_AUTO_ADVANCE", "false").lower() in (
     "1", "true", "yes",
 )
+BUILD_MAX_CHAIN = int(os.environ.get("BUILD_MAX_CHAIN", "50"))
 
 BOT_DIR = Path(__file__).parent
 ADMIN_CHAT_ID = next(iter(ALLOWED_CHAT_IDS))

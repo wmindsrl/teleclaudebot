@@ -29,6 +29,7 @@ from telegram.constants import ParseMode, ChatAction
 from config import (
     TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_IDS, PROJECTS_BASE_DIR,
     WHISPER_LANGUAGE, BOT_DIR, DRAFT_STREAMING_ENABLED, PIPELINE_AUTO_ADVANCE,
+    BUILD_MAX_CHAIN,
 )
 from claude_bridge import (
     ClaudeInstance, extract_text_from_events, extract_buttons, extract_task_markers,
@@ -48,6 +49,7 @@ from pipeline import (
     count_plan_tasks,
     format_status,
     load_state,
+    pending_plan_tasks,
     reset_pipeline,
     save_state,
     start_idea,
@@ -378,7 +380,7 @@ async def _pipeline_post_response(
     hints = {
         PHASE_SPEC_REVIEW: "📄 Spec pronta. Approvi?",
         PHASE_PLAN_REVIEW: "📋 Piano pronto. Avvio build?",
-        PHASE_BUILDING: "🔨 Build in corso. Prossimo task o review?",
+        PHASE_BUILDING: "🔨 Build in corso. Prossimo task, build tutto, o review?",
         PHASE_REVIEWING: "🔍 Review completata?",
         PHASE_DONE: "✅ Pipeline completata.",
     }
@@ -407,10 +409,13 @@ def _pipeline_action_keyboard_for_project(
             InlineKeyboardButton("✏️ Modifica piano", callback_data="pipeline:revise_plan"),
         ]])
     if state.phase == PHASE_BUILDING:
-        return InlineKeyboardMarkup([[
-            InlineKeyboardButton("▶️ Prossimo task", callback_data="pipeline:build_step"),
-            InlineKeyboardButton("🔍 Review", callback_data="pipeline:start_review"),
-        ]])
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("▶️ Prossimo task", callback_data="pipeline:build_step"),
+                InlineKeyboardButton("⚡ Build tutto", callback_data="pipeline:build_all"),
+            ],
+            [InlineKeyboardButton("🔍 Review", callback_data="pipeline:start_review")],
+        ])
     if state.phase == PHASE_REVIEWING:
         return InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ Chiudi pipeline", callback_data="pipeline:finish"),
@@ -440,34 +445,125 @@ async def _pipeline_approve_plan(bot, chat_id: int, project_dir: str) -> None:
         reply_markup=_pipeline_action_keyboard_for_project(state, project_dir),
     )
     if PIPELINE_AUTO_ADVANCE:
-        await _pipeline_build_step(bot, chat_id, project_dir)
+        await _pipeline_build_all(bot, chat_id, project_dir)
 
 
-async def _pipeline_build_step(bot, chat_id: int, project_dir: str) -> None:
+async def _pipeline_build_step(
+    bot, chat_id: int, project_dir: str, *, auto_review: bool = True,
+) -> tuple[bool, int, int]:
+    """Run one build task. Returns (can_continue, done, total)."""
     state = load_state(project_dir)
     if not state.plan_path:
         await bot.send_message(chat_id=chat_id, text="Nessun piano approvato. Usa /plan prima.")
-        return
+        return False, 0, 0
+
+    plan_file = Path(project_dir) / state.plan_path
+    done_before, total = count_plan_tasks(plan_file)
+    if total == 0:
+        await bot.send_message(chat_id=chat_id, text="Il piano non ha task checkbox.")
+        return False, 0, 0
+    if done_before >= total:
+        if auto_review:
+            await _pipeline_start_review(bot, chat_id, project_dir)
+        return False, done_before, total
+
     builder = builder_for_state(project_dir)
     if not CursorInstance.is_available():
         await bot.send_message(
             chat_id=chat_id,
             text="⚠️ Cursor CLI (`agent`) non trovato. Installa da cursor.com/docs/cli/headless",
         )
-        return
+        return False, done_before, total
+
     prompt = start_build_prompt(state)
     events = await _send_to_agent(bot, chat_id, builder, prompt, auto_start=False)
+    if any(e.get("type") == "_error" for e in events):
+        return False, done_before, total
+
     state = after_agent_response(project_dir, events, builder)
-    done, total = count_plan_tasks(Path(project_dir) / state.plan_path)
+    done, total = count_plan_tasks(plan_file)
     state.build_task = done
     state.build_total = total
     save_state(project_dir, state)
-    if state.phase == PHASE_REVIEWING or (total and done >= total):
-        state, review_prompt = start_review_phase(state, project_dir)
-        reviewer = reviewer_for_state(project_dir)
-        rev_events = await _send_to_agent(bot, chat_id, reviewer, review_prompt, auto_start=True)
-        state = after_agent_response(project_dir, rev_events, reviewer)
+
+    if auto_review and (state.phase == PHASE_REVIEWING or (total and done >= total)):
+        await _pipeline_start_review(bot, chat_id, project_dir)
+        return False, done, total
+
     await _pipeline_post_response(bot, chat_id, project_dir, state)
+    return pending_plan_tasks(plan_file) > 0, done, total
+
+
+async def _pipeline_build_all(bot, chat_id: int, project_dir: str) -> None:
+    """Execute all pending plan tasks sequentially, then run review."""
+    state = load_state(project_dir)
+    if not state.plan_path:
+        await bot.send_message(chat_id=chat_id, text="Nessun piano approvato. Usa /plan prima.")
+        return
+
+    if state.phase == PHASE_PLAN_REVIEW:
+        state = approve_plan(state, project_dir)
+    elif state.phase != PHASE_BUILDING:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"Pipeline non in fase build (fase: {state.phase}). Usa /pipeline.",
+        )
+        return
+
+    plan_file = Path(project_dir) / state.plan_path
+    pending = pending_plan_tasks(plan_file)
+    if pending == 0:
+        done, total = count_plan_tasks(plan_file)
+        await bot.send_message(chat_id=chat_id, text=f"✅ Tutti i task completati ({done}/{total}).")
+        await _pipeline_start_review(bot, chat_id, project_dir)
+        return
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"⚡ Build automatico: {pending} task in coda (max {BUILD_MAX_CHAIN})...",
+    )
+
+    steps = 0
+    while steps < BUILD_MAX_CHAIN:
+        pending = pending_plan_tasks(plan_file)
+        if pending == 0:
+            break
+
+        done, total = count_plan_tasks(plan_file)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"▶️ Task {done + 1}/{total}...",
+        )
+
+        can_continue, done, total = await _pipeline_build_step(
+            bot, chat_id, project_dir, auto_review=False,
+        )
+        steps += 1
+        if not can_continue:
+            break
+
+    state = load_state(project_dir)
+    done, total = count_plan_tasks(plan_file)
+    state.build_task = done
+    state.build_total = total
+    save_state(project_dir, state)
+
+    if total and done >= total:
+        await bot.send_message(chat_id=chat_id, text=f"✅ Build completato ({done}/{total}). Avvio review...")
+        await _pipeline_start_review(bot, chat_id, project_dir)
+    elif steps >= BUILD_MAX_CHAIN and pending_plan_tasks(plan_file) > 0:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"⏸️ Limite raggiunto ({BUILD_MAX_CHAIN} task). "
+                 f"Progresso: {done}/{total}. Usa /build all per continuare.",
+            reply_markup=_pipeline_action_keyboard_for_project(state, project_dir),
+        )
+    else:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"⏸️ Build in pausa: {done}/{total} task.",
+            reply_markup=_pipeline_action_keyboard_for_project(state, project_dir),
+        )
 
 
 async def _pipeline_start_review(bot, chat_id: int, project_dir: str) -> None:
@@ -497,7 +593,7 @@ async def _route_pipeline_message(
     if pipeline.phase == PHASE_BUILDING:
         await bot.send_message(
             chat_id=chat_id,
-            text="Pipeline in build. Usa /build per il prossimo task o i pulsanti sotto.",
+            text="Pipeline in build. Usa /build, /build all, o i pulsanti sotto.",
             reply_markup=_pipeline_action_keyboard_for_project(pipeline, project_dir),
         )
         return True
@@ -969,7 +1065,13 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _project_selected(state):
         await _show_project_list(update.message, chat_id)
         return
-    await _pipeline_build_step(context.bot, chat_id, state["project_dir"])
+
+    project_dir = state["project_dir"]
+    arg = (context.args[0].lower() if context.args else "").strip()
+    if arg == "all":
+        await _pipeline_build_all(context.bot, chat_id, project_dir)
+    else:
+        await _pipeline_build_step(context.bot, chat_id, project_dir)
 
 
 @authorized
@@ -1019,6 +1121,9 @@ async def handle_pipeline_callback(update: Update, context: ContextTypes.DEFAULT
         await _pipeline_post_response(context.bot, chat_id, project_dir, pl)
     elif action == "build_step":
         await _pipeline_build_step(context.bot, chat_id, project_dir)
+    elif action == "build_all":
+        await query.message.reply_text("⚡ Avvio build automatico...")
+        await _pipeline_build_all(context.bot, chat_id, project_dir)
     elif action == "start_review":
         await _pipeline_start_review(context.bot, chat_id, project_dir)
     elif action == "finish":
