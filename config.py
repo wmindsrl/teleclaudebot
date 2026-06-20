@@ -25,6 +25,10 @@ OPENAI_API_KEY = _require_env("OPENAI_API_KEY")
 WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "it")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "opus")
 DAILY_COST_WARN_USD = float(os.environ.get("DAILY_COST_WARN_USD", "5.0"))
+DRAFT_STREAMING_ENABLED = os.environ.get("DRAFT_STREAMING_ENABLED", "true").lower() in (
+    "1", "true", "yes",
+)
+DRAFT_UPDATE_INTERVAL_MS = int(os.environ.get("DRAFT_UPDATE_INTERVAL_MS", "300"))
 
 BOT_DIR = Path(__file__).parent
 ADMIN_CHAT_ID = next(iter(ALLOWED_CHAT_IDS))

@@ -5,12 +5,17 @@ import json
 import logging
 import subprocess
 import signal
+import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 
-from config import CLAUDE_MODEL
+from config import CLAUDE_MODEL, DRAFT_UPDATE_INTERVAL_MS
 
 log = logging.getLogger("claude-bridge")
+
+OnPartialCallback = Callable[[str], Awaitable[None]]
+_PARTIAL_MIN_INTERVAL = DRAFT_UPDATE_INTERVAL_MS / 1000.0
 
 
 def _build_system_prompt(project_dir: str, mode: str = "auto") -> str:
@@ -151,17 +156,27 @@ class ClaudeInstance:
         """True if Claude is currently processing a message."""
         return self._lock.locked()
 
-    async def send_message(self, text: str) -> list[dict]:
+    async def send_message(
+        self,
+        text: str,
+        on_partial: OnPartialCallback | None = None,
+    ) -> list[dict]:
         """Send a message to Claude and collect all response events.
 
         Returns list of parsed JSON events from Claude's output.
         Uses --resume to maintain conversation history across calls.
         Serialized via asyncio.Lock — concurrent calls wait their turn.
+        If on_partial is set, it is called with growing assistant text as
+        stream-json events arrive.
         """
         async with self._lock:
-            return await self._send_message_locked(text)
+            return await self._send_message_locked(text, on_partial)
 
-    async def _send_message_locked(self, text: str) -> list[dict]:
+    async def _send_message_locked(
+        self,
+        text: str,
+        on_partial: OnPartialCallback | None = None,
+    ) -> list[dict]:
         """Internal send_message, must be called with self._lock held."""
         self.status = "working"
         events = []
@@ -180,22 +195,29 @@ class ClaudeInstance:
             )
             self._active_proc = proc
 
-            # Send message via stdin, then close to trigger processing
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(input=text.encode("utf-8")),
-                timeout=600,  # 10 minutes max
-            )
+            assert proc.stdin and proc.stdout and proc.stderr
+            proc.stdin.write(text.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
 
-            stderr_text = ""
-            if stderr_bytes:
-                stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-                if stderr_text:
-                    log.warning("[%s] stderr: %s", self.project_name, stderr_text[:500])
-
-            # Parse stdout line by line
+            last_partial = ""
+            last_update = 0.0
             non_json_lines = []
-            for line in stdout_bytes.decode("utf-8", errors="replace").splitlines():
-                line = line.strip()
+
+            while True:
+                try:
+                    line_bytes = await asyncio.wait_for(
+                        proc.stdout.readline(), timeout=600,
+                    )
+                except asyncio.TimeoutError:
+                    log.error("[%s] Message timed out after 600s", self.project_name)
+                    self.stop()
+                    break
+
+                if not line_bytes:
+                    break
+
+                line = line_bytes.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
                 try:
@@ -205,6 +227,30 @@ class ClaudeInstance:
                 except json.JSONDecodeError:
                     non_json_lines.append(line)
                     log.debug("[%s] Non-JSON line: %s", self.project_name, line[:100])
+                    continue
+
+                if on_partial:
+                    current = extract_text_from_events(events)
+                    if current and current != last_partial:
+                        now = time.monotonic()
+                        if now - last_update >= _PARTIAL_MIN_INTERVAL:
+                            await on_partial(current)
+                            last_partial = current
+                            last_update = now
+
+            if on_partial:
+                current = extract_text_from_events(events)
+                if current and current != last_partial:
+                    await on_partial(current)
+
+            stderr_bytes = await proc.stderr.read()
+            await proc.wait()
+
+            stderr_text = ""
+            if stderr_bytes:
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+                if stderr_text:
+                    log.warning("[%s] stderr: %s", self.project_name, stderr_text[:500])
 
             # Surface errors: if no assistant response was produced, capture
             # stderr and non-JSON output so the caller can show them.
@@ -236,19 +282,19 @@ class ClaudeInstance:
 
         return events
 
-    async def start(self) -> list[dict]:
+    async def start(self, on_partial: OnPartialCallback | None = None) -> list[dict]:
         """Start the Claude session with an initial prompt."""
         self.status = "starting"
         self.started_at = datetime.now()
         self.session_id = None  # Fresh session
         prompt = "Read TODO.md and report your current status. Be brief."
-        return await self.send_message(prompt)
+        return await self.send_message(prompt, on_partial=on_partial)
 
-    async def restart(self) -> list[dict]:
+    async def restart(self, on_partial: OnPartialCallback | None = None) -> list[dict]:
         """Restart the session — start fresh, Claude reads TODO.md again."""
         self.stop()
         self.session_id = None
-        return await self.start()
+        return await self.start(on_partial=on_partial)
 
     def stop(self) -> None:
         """Stop any active Claude process."""

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -27,10 +28,11 @@ from telegram.constants import ParseMode, ChatAction
 
 from config import (
     TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_IDS, PROJECTS_BASE_DIR,
-    WHISPER_LANGUAGE, BOT_DIR,
+    WHISPER_LANGUAGE, BOT_DIR, DRAFT_STREAMING_ENABLED,
 )
 from claude_bridge import (
     ClaudeInstance, extract_text_from_events, extract_buttons, extract_task_markers,
+    OnPartialCallback,
 )
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -225,23 +227,91 @@ class TypingIndicator:
             pass
 
 
-async def _ensure_session(instance: ClaudeInstance) -> None:
-    if not instance.session_id and not instance.is_busy:
-        await instance.start()
+def _new_draft_id() -> int:
+    return (int(time.time() * 1000) % 2_000_000_000) or 1
+
+
+class DraftStreamer:
+    """Stream partial Claude output via Telegram sendMessageDraft (Bot API 10+)."""
+
+    def __init__(self, bot, chat_id: int):
+        self.bot = bot
+        self.chat_id = chat_id
+        self.draft_id = _new_draft_id()
+        self.enabled = False
+        self._last_sent = ""
+
+    async def start(self) -> bool:
+        if not DRAFT_STREAMING_ENABLED:
+            return False
+        if not hasattr(self.bot, "send_message_draft"):
+            log.debug("send_message_draft not available in this python-telegram-bot version")
+            return False
+        try:
+            await self.bot.send_message_draft(
+                chat_id=self.chat_id,
+                draft_id=self.draft_id,
+                text="",
+            )
+            self.enabled = True
+            return True
+        except Exception as e:
+            log.warning("Draft streaming unavailable, falling back to typing: %s", e)
+            return False
+
+    async def update(self, raw_text: str) -> None:
+        if not self.enabled or not raw_text:
+            return
+        clean, _ = extract_buttons(raw_text)
+        text = clean[:4000]
+        if not text or text == self._last_sent:
+            return
+        try:
+            await self.bot.send_message_draft(
+                chat_id=self.chat_id,
+                draft_id=self.draft_id,
+                text=text,
+            )
+            self._last_sent = text
+        except Exception as e:
+            log.debug("Draft update failed: %s", e)
+
+
+async def _claude_call_with_stream(
+    bot,
+    chat_id: int,
+    call: Callable[..., Awaitable[list[dict]]],
+    *args,
+    **kwargs,
+) -> list[dict]:
+    """Run a Claude call with draft streaming, falling back to typing indicator."""
+    draft = DraftStreamer(bot, chat_id)
+    typing = TypingIndicator(bot, chat_id)
+    use_draft = await draft.start()
+    if not use_draft:
+        await typing.start()
+    try:
+        async def on_partial(text: str) -> None:
+            if use_draft:
+                await draft.update(text)
+
+        return await call(*args, on_partial=on_partial, **kwargs)
+    finally:
+        await typing.stop()
 
 
 async def _send_to_claude(
     bot, chat_id: int, instance: ClaudeInstance, text: str,
 ) -> None:
-    """Send a message to Claude with a typing indicator, then deliver the response."""
+    """Send a message to Claude with live draft streaming, then persist the response."""
     mark_project_started(instance.project_dir)
-    await _ensure_session(instance)
-    typing = TypingIndicator(bot, chat_id)
-    await typing.start()
-    try:
-        events = await instance.send_message(text)
-    finally:
-        await typing.stop()
+
+    async def run(*, on_partial: OnPartialCallback | None = None) -> list[dict]:
+        if not instance.session_id and not instance.is_busy:
+            await instance.start(on_partial=on_partial)
+        return await instance.send_message(text, on_partial=on_partial)
+
+    events = await _claude_call_with_stream(bot, chat_id, run)
     await _send_claude_response(bot, chat_id, events, instance)
 
 
@@ -583,12 +653,8 @@ async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     instance = _get_or_create_instance(project_dir)
     await update.message.reply_text("🔄 Riavvio Claude...")
 
-    typing = TypingIndicator(context.bot, update.effective_chat.id)
-    await typing.start()
-    try:
-        events = await instance.restart()
-    finally:
-        await typing.stop()
+    events = await _claude_call_with_stream(
+        context.bot, update.effective_chat.id, instance.restart)
     await _send_claude_response(
         context.bot, update.effective_chat.id, events, instance)
 
@@ -646,12 +712,8 @@ async def handle_project_callback(update: Update, context: ContextTypes.DEFAULT_
     await query.message.reply_text(f"Progetto: {name}", reply_markup=_main_keyboard())
 
     if needs_start:
-        typing = TypingIndicator(context.bot, chat_id)
-        await typing.start()
-        try:
-            events = await instance.start()
-        finally:
-            await typing.stop()
+        events = await _claude_call_with_stream(
+            context.bot, chat_id, instance.start)
         await _send_claude_response(context.bot, chat_id, events, instance)
 
 
@@ -680,12 +742,8 @@ async def handle_control_callback(update: Update, context: ContextTypes.DEFAULT_
             return
         mark_project_started(project_dir)
         instance = _get_or_create_instance(project_dir)
-        typing = TypingIndicator(context.bot, chat_id)
-        await typing.start()
-        try:
-            events = await instance.start()
-        finally:
-            await typing.stop()
+        events = await _claude_call_with_stream(
+            context.bot, chat_id, instance.start)
         text, keyboard = _build_status_panel(project_dir)
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
@@ -708,12 +766,8 @@ async def handle_control_callback(update: Update, context: ContextTypes.DEFAULT_
     elif action == "restart":
         mark_project_started(project_dir)
         instance = _get_or_create_instance(project_dir)
-        typing = TypingIndicator(context.bot, chat_id)
-        await typing.start()
-        try:
-            events = await instance.restart()
-        finally:
-            await typing.stop()
+        events = await _claude_call_with_stream(
+            context.bot, chat_id, instance.restart)
         text, keyboard = _build_status_panel(project_dir)
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
