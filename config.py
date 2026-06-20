@@ -29,6 +29,10 @@ DRAFT_STREAMING_ENABLED = os.environ.get("DRAFT_STREAMING_ENABLED", "true").lowe
     "1", "true", "yes",
 )
 DRAFT_UPDATE_INTERVAL_MS = int(os.environ.get("DRAFT_UPDATE_INTERVAL_MS", "300"))
+CURSOR_MODEL = os.environ.get("CURSOR_MODEL", "composer-2.5")
+PIPELINE_AUTO_ADVANCE = os.environ.get("PIPELINE_AUTO_ADVANCE", "false").lower() in (
+    "1", "true", "yes",
+)
 
 BOT_DIR = Path(__file__).parent
 ADMIN_CHAT_ID = next(iter(ALLOWED_CHAT_IDS))

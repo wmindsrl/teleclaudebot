@@ -28,11 +28,43 @@ from telegram.constants import ParseMode, ChatAction
 
 from config import (
     TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_IDS, PROJECTS_BASE_DIR,
-    WHISPER_LANGUAGE, BOT_DIR, DRAFT_STREAMING_ENABLED,
+    WHISPER_LANGUAGE, BOT_DIR, DRAFT_STREAMING_ENABLED, PIPELINE_AUTO_ADVANCE,
 )
 from claude_bridge import (
     ClaudeInstance, extract_text_from_events, extract_buttons, extract_task_markers,
     OnPartialCallback,
+)
+from cursor_bridge import CursorInstance
+from agent_registry import get_chat_instance
+from pipeline import (
+    PHASE_BRAINSTORMING,
+    PHASE_BUILDING,
+    PHASE_DONE,
+    PHASE_PLANNING,
+    PHASE_PLAN_REVIEW,
+    PHASE_REVIEWING,
+    PHASE_SPEC_REVIEW,
+    PipelineState,
+    count_plan_tasks,
+    format_status,
+    load_state,
+    reset_pipeline,
+    save_state,
+    start_idea,
+)
+from pipeline_runner import (
+    after_agent_response,
+    approve_plan,
+    approve_spec,
+    brainstorm_prompt,
+    builder_for_state,
+    planner_for_state,
+    PLAN_PROMPT,
+    reviewer_for_state,
+    revise_plan,
+    revise_spec,
+    start_build_prompt,
+    start_review_phase,
 )
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -119,9 +151,9 @@ def _get_instance(project_dir: str) -> ClaudeInstance | None:
 
 
 def _get_or_create_instance(project_dir: str) -> ClaudeInstance:
-    if project_dir not in claude_instances:
-        claude_instances[project_dir] = ClaudeInstance(project_dir)
-    return claude_instances[project_dir]
+    inst = get_chat_instance(project_dir)
+    claude_instances[project_dir] = inst
+    return inst
 
 
 # ── Persistent keyboard ──────────────────────────────────────────────────────
@@ -300,19 +332,184 @@ async def _claude_call_with_stream(
         await typing.stop()
 
 
-async def _send_to_claude(
-    bot, chat_id: int, instance: ClaudeInstance, text: str,
-) -> None:
-    """Send a message to Claude with live draft streaming, then persist the response."""
+async def _send_to_agent(
+    bot,
+    chat_id: int,
+    instance: ClaudeInstance | CursorInstance,
+    text: str,
+    *,
+    auto_start: bool = True,
+) -> list[dict]:
+    """Send a message to an agent backend with draft streaming."""
     mark_project_started(instance.project_dir)
 
     async def run(*, on_partial: OnPartialCallback | None = None) -> list[dict]:
-        if not instance.session_id and not instance.is_busy:
-            await instance.start(on_partial=on_partial)
+        if auto_start and isinstance(instance, ClaudeInstance):
+            if not instance.session_id and not instance.is_busy:
+                await instance.start(on_partial=on_partial)
         return await instance.send_message(text, on_partial=on_partial)
 
     events = await _claude_call_with_stream(bot, chat_id, run)
-    await _send_claude_response(bot, chat_id, events, instance)
+    await _send_agent_response(bot, chat_id, events, instance)
+    return events
+
+
+async def _send_to_claude(
+    bot, chat_id: int, instance: ClaudeInstance, text: str,
+) -> None:
+    """Send a message to the default chat Claude session."""
+    events = await _send_to_agent(bot, chat_id, instance, text)
+    state = after_agent_response(instance.project_dir, events, instance)
+    await _pipeline_post_response(bot, chat_id, instance.project_dir, state)
+
+
+
+async def _pipeline_post_response(
+    bot, chat_id: int, project_dir: str, state: PipelineState,
+) -> None:
+    """Send pipeline approval buttons after an agent response."""
+    if not state.is_active():
+        return
+
+    keyboard = _pipeline_action_keyboard_for_project(state, project_dir)
+    if not keyboard:
+        return
+
+    hints = {
+        PHASE_SPEC_REVIEW: "📄 Spec pronta. Approvi?",
+        PHASE_PLAN_REVIEW: "📋 Piano pronto. Avvio build?",
+        PHASE_BUILDING: "🔨 Build in corso. Prossimo task o review?",
+        PHASE_REVIEWING: "🔍 Review completata?",
+        PHASE_DONE: "✅ Pipeline completata.",
+    }
+    hint = hints.get(state.phase)
+    if hint:
+        await bot.send_message(chat_id=chat_id, text=hint, reply_markup=keyboard)
+
+    if PIPELINE_AUTO_ADVANCE:
+        if state.phase == PHASE_SPEC_REVIEW:
+            await _pipeline_approve_spec(bot, chat_id, project_dir)
+        elif state.phase == PHASE_PLAN_REVIEW:
+            await _pipeline_approve_plan(bot, chat_id, project_dir)
+
+
+def _pipeline_action_keyboard_for_project(
+    state: PipelineState, _project_dir: str,
+) -> InlineKeyboardMarkup | None:
+    if state.phase == PHASE_SPEC_REVIEW:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Approva spec", callback_data="pipeline:approve_spec"),
+            InlineKeyboardButton("✏️ Modifica", callback_data="pipeline:revise_spec"),
+        ]])
+    if state.phase == PHASE_PLAN_REVIEW:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("▶️ Avvia build", callback_data="pipeline:approve_plan"),
+            InlineKeyboardButton("✏️ Modifica piano", callback_data="pipeline:revise_plan"),
+        ]])
+    if state.phase == PHASE_BUILDING:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("▶️ Prossimo task", callback_data="pipeline:build_step"),
+            InlineKeyboardButton("🔍 Review", callback_data="pipeline:start_review"),
+        ]])
+    if state.phase == PHASE_REVIEWING:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Chiudi pipeline", callback_data="pipeline:finish"),
+        ]])
+    if state.phase == PHASE_DONE:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔄 Nuova feature", callback_data="pipeline:reset"),
+        ]])
+    return None
+
+
+async def _pipeline_approve_spec(bot, chat_id: int, project_dir: str) -> None:
+    state = load_state(project_dir)
+    state, prompt = approve_spec(state, project_dir)
+    planner = planner_for_state(project_dir)
+    events = await _send_to_agent(bot, chat_id, planner, prompt, auto_start=True)
+    state = after_agent_response(project_dir, events, planner)
+    await _pipeline_post_response(bot, chat_id, project_dir, state)
+
+
+async def _pipeline_approve_plan(bot, chat_id: int, project_dir: str) -> None:
+    state = load_state(project_dir)
+    state = approve_plan(state, project_dir)
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"🔨 Build con Composer. Task 0/{state.build_total}",
+        reply_markup=_pipeline_action_keyboard_for_project(state, project_dir),
+    )
+    if PIPELINE_AUTO_ADVANCE:
+        await _pipeline_build_step(bot, chat_id, project_dir)
+
+
+async def _pipeline_build_step(bot, chat_id: int, project_dir: str) -> None:
+    state = load_state(project_dir)
+    if not state.plan_path:
+        await bot.send_message(chat_id=chat_id, text="Nessun piano approvato. Usa /plan prima.")
+        return
+    builder = builder_for_state(project_dir)
+    if not CursorInstance.is_available():
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Cursor CLI (`agent`) non trovato. Installa da cursor.com/docs/cli/headless",
+        )
+        return
+    prompt = start_build_prompt(state)
+    events = await _send_to_agent(bot, chat_id, builder, prompt, auto_start=False)
+    state = after_agent_response(project_dir, events, builder)
+    done, total = count_plan_tasks(Path(project_dir) / state.plan_path)
+    state.build_task = done
+    state.build_total = total
+    save_state(project_dir, state)
+    if state.phase == PHASE_REVIEWING or (total and done >= total):
+        state, review_prompt = start_review_phase(state, project_dir)
+        reviewer = reviewer_for_state(project_dir)
+        rev_events = await _send_to_agent(bot, chat_id, reviewer, review_prompt, auto_start=True)
+        state = after_agent_response(project_dir, rev_events, reviewer)
+    await _pipeline_post_response(bot, chat_id, project_dir, state)
+
+
+async def _pipeline_start_review(bot, chat_id: int, project_dir: str) -> None:
+    state = load_state(project_dir)
+    state, prompt = start_review_phase(state, project_dir)
+    reviewer = reviewer_for_state(project_dir)
+    events = await _send_to_agent(bot, chat_id, reviewer, prompt, auto_start=True)
+    state = after_agent_response(project_dir, events, reviewer)
+    await _pipeline_post_response(bot, chat_id, project_dir, state)
+
+
+async def _route_pipeline_message(
+    bot, chat_id: int, project_dir: str, text: str,
+) -> bool:
+    """Route message to the correct pipeline agent. Returns True if handled."""
+    pipeline = load_state(project_dir)
+    if not pipeline.is_active():
+        return False
+
+    if pipeline.uses_planner():
+        planner = planner_for_state(project_dir)
+        events = await _send_to_agent(bot, chat_id, planner, text, auto_start=True)
+        state = after_agent_response(project_dir, events, planner)
+        await _pipeline_post_response(bot, chat_id, project_dir, state)
+        return True
+
+    if pipeline.phase == PHASE_BUILDING:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Pipeline in build. Usa /build per il prossimo task o i pulsanti sotto.",
+            reply_markup=_pipeline_action_keyboard_for_project(pipeline, project_dir),
+        )
+        return True
+
+    if pipeline.phase == PHASE_REVIEWING:
+        reviewer = reviewer_for_state(project_dir)
+        events = await _send_to_agent(bot, chat_id, reviewer, text, auto_start=True)
+        state = after_agent_response(project_dir, events, reviewer)
+        await _pipeline_post_response(bot, chat_id, project_dir, state)
+        return True
+
+    return False
 
 
 # ── Voice ─────────────────────────────────────────────────────────────────────
@@ -436,26 +633,37 @@ async def _deliver_message(bot, chat_id: int, text: str, buttons: list[str]) -> 
         await _send_long_message(bot, chat_id, text)
 
 
-async def _send_claude_response(bot, chat_id: int, events: list[dict], instance: ClaudeInstance):
-    """Parse Claude events and send response to Telegram."""
+async def _send_agent_response(
+    bot, chat_id: int, events: list[dict],
+    instance: ClaudeInstance | CursorInstance,
+):
+    """Parse agent events and send response to Telegram."""
     text = extract_text_from_events(events)
     if not text:
         return
 
-    task_start, task_done = extract_task_markers(text)
-    if task_start:
-        instance.current_task = task_start
-    if task_done:
-        instance.current_task = ""
+    if isinstance(instance, ClaudeInstance):
+        task_start, task_done = extract_task_markers(text)
+        if task_start:
+            instance.current_task = task_start
+        if task_done:
+            instance.current_task = ""
 
     clean_text, buttons = extract_buttons(text)
 
-    state = get_state(chat_id)
-    if state.get("project_dir") != instance.project_dir:
+    user_state_entry = get_state(chat_id)
+    if user_state_entry.get("project_dir") != instance.project_dir:
         project_name = Path(instance.project_dir).name
         clean_text = f"📂 {project_name}:\n\n{clean_text}"
 
     await _deliver_message(bot, chat_id, clean_text, buttons)
+
+
+async def _send_claude_response(
+    bot, chat_id: int, events: list[dict], instance: ClaudeInstance,
+):
+    """Backward-compatible alias."""
+    await _send_agent_response(bot, chat_id, events, instance)
 
 
 # ── Command handlers ──────────────────────────────────────────────────────────
@@ -467,7 +675,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🤖 *TeleClaudeBot v2*\n\n"
         "Seleziona un progetto con /projects, poi scrivi messaggi "
         "per comunicare con Claude.\n\n"
-        "Comandi: /projects /status /todos /mode /restart"
+        "Comandi: /projects /status /todos /mode /restart\n"
+        "Pipeline: /idea /pipeline /plan /build /review"
     )
     await safe_reply(update.message, text, reply_markup=_main_keyboard())
 
@@ -560,6 +769,10 @@ def _build_status_panel(project_dir: str) -> tuple[str, InlineKeyboardMarkup]:
         parts = [f"{_PRIO_ICONS[k]}{v}" for k, v in prio_counts.items() if v]
         prio_str = " ".join(parts) if parts else "0"
         lines.append(f"📋 {len(data['pending'])} da fare ({prio_str}) | ✅ {len(data['completed'])}")
+
+    pipeline = load_state(project_dir)
+    if pipeline.is_active():
+        lines.append(f"🔄 Pipeline: {pipeline.phase} ({pipeline.feature})")
 
     rows = []
     if instance and instance.session_id:
@@ -673,6 +886,149 @@ async def cmd_restart_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stderr=subprocess.DEVNULL, close_fds=True,
     )
     sys.exit(0)
+
+
+# ── Pipeline commands (Superpowers: spec → plan → build → review) ─────────────
+
+@authorized
+async def cmd_idea(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    if not _project_selected(state):
+        await _show_project_list(update.message, chat_id)
+        return
+
+    idea = " ".join(context.args).strip() if context.args else ""
+    if not idea:
+        await update.message.reply_text("Uso: /idea <descrizione della feature>")
+        return
+
+    project_dir = state["project_dir"]
+    start_idea(project_dir, idea)
+    planner = planner_for_state(project_dir)
+    events = await _send_to_agent(
+        context.bot, chat_id, planner, brainstorm_prompt(idea), auto_start=True,
+    )
+    pl = after_agent_response(project_dir, events, planner)
+    await _pipeline_post_response(context.bot, chat_id, project_dir, pl)
+
+
+@authorized
+async def cmd_pipeline(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    if not _project_selected(state):
+        await _show_project_list(update.message, chat_id)
+        return
+
+    project_dir = state["project_dir"]
+    if context.args and context.args[0].lower() == "reset":
+        reset_pipeline(project_dir)
+        await update.message.reply_text("🔄 Pipeline resettata.")
+        return
+
+    pl = load_state(project_dir)
+    text = format_status(pl, project_dir)
+    keyboard = _pipeline_action_keyboard_for_project(pl, project_dir)
+    await safe_reply(update.message, text, reply_markup=keyboard)
+
+
+@authorized
+async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    if not _project_selected(state):
+        await _show_project_list(update.message, chat_id)
+        return
+
+    project_dir = state["project_dir"]
+    pl = load_state(project_dir)
+    if pl.phase == PHASE_SPEC_REVIEW:
+        await _pipeline_approve_spec(context.bot, chat_id, project_dir)
+        return
+    if pl.phase in (PHASE_PLANNING, PHASE_BRAINSTORMING):
+        planner = planner_for_state(project_dir)
+        spec = pl.spec_path or pl.feature
+        events = await _send_to_agent(
+            context.bot, chat_id, planner,
+            PLAN_PROMPT.format(spec_path=spec), auto_start=True,
+        )
+        pl = after_agent_response(project_dir, events, planner)
+        await _pipeline_post_response(context.bot, chat_id, project_dir, pl)
+        return
+
+    await update.message.reply_text(
+        f"Fase attuale: {pl.phase}. Avvia con /idea o controlla con /pipeline."
+    )
+
+
+@authorized
+async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    if not _project_selected(state):
+        await _show_project_list(update.message, chat_id)
+        return
+    await _pipeline_build_step(context.bot, chat_id, state["project_dir"])
+
+
+@authorized
+async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    if not _project_selected(state):
+        await _show_project_list(update.message, chat_id)
+        return
+    await _pipeline_start_review(context.bot, chat_id, state["project_dir"])
+
+
+async def handle_pipeline_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    chat_id = query.message.chat.id
+    if chat_id not in ALLOWED_CHAT_IDS:
+        return
+
+    state = get_state(chat_id)
+    if not _project_selected(state):
+        return
+
+    project_dir = state["project_dir"]
+    action = query.data.split(":", 1)[1]
+
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    if action == "approve_spec":
+        await query.message.reply_text("✅ Spec approvata — genero il piano...")
+        await _pipeline_approve_spec(context.bot, chat_id, project_dir)
+    elif action == "revise_spec":
+        revise_spec(load_state(project_dir), project_dir)
+        await query.message.reply_text("✏️ Scrivi cosa modificare nella spec.")
+    elif action == "approve_plan":
+        await query.message.reply_text("▶️ Avvio build con Composer...")
+        await _pipeline_approve_plan(context.bot, chat_id, project_dir)
+    elif action == "revise_plan":
+        pl, prompt = revise_plan(load_state(project_dir), project_dir)
+        planner = planner_for_state(project_dir)
+        events = await _send_to_agent(context.bot, chat_id, planner, prompt, auto_start=True)
+        pl = after_agent_response(project_dir, events, planner)
+        await _pipeline_post_response(context.bot, chat_id, project_dir, pl)
+    elif action == "build_step":
+        await _pipeline_build_step(context.bot, chat_id, project_dir)
+    elif action == "start_review":
+        await _pipeline_start_review(context.bot, chat_id, project_dir)
+    elif action == "finish":
+        pl = load_state(project_dir)
+        pl.phase = PHASE_DONE
+        save_state(project_dir, pl)
+        await query.message.reply_text("✅ Pipeline chiusa.")
+    elif action == "reset":
+        reset_pipeline(project_dir)
+        await query.message.reply_text("🔄 Pipeline resettata. Usa /idea per una nuova feature.")
 
 
 # ── Callback handlers ────────────────────────────────────────────────────────
@@ -910,7 +1266,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _show_project_list(update.message, chat_id)
         return
 
-    instance = _get_or_create_instance(state["project_dir"])
+    project_dir = state["project_dir"]
+    if await _route_pipeline_message(context.bot, chat_id, project_dir, text):
+        return
+
+    instance = _get_or_create_instance(project_dir)
     await _send_to_claude(context.bot, chat_id, instance, text)
 
 
@@ -1032,6 +1392,11 @@ async def post_init(application: Application):
         BotCommand("todos", "Lista TODO"),
         BotCommand("mode", "Toggle auto/manual"),
         BotCommand("restart", "Riavvia Claude"),
+        BotCommand("idea", "Nuova feature (pipeline)"),
+        BotCommand("pipeline", "Stato pipeline"),
+        BotCommand("plan", "Genera piano"),
+        BotCommand("build", "Esegui task (Composer)"),
+        BotCommand("review", "Code review"),
     ]
     await application.bot.set_my_commands(commands)
 
@@ -1069,6 +1434,11 @@ def main():
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("restart", cmd_restart))
     app.add_handler(CommandHandler("restart_bot", cmd_restart_bot))
+    app.add_handler(CommandHandler("idea", cmd_idea))
+    app.add_handler(CommandHandler("pipeline", cmd_pipeline))
+    app.add_handler(CommandHandler("plan", cmd_plan))
+    app.add_handler(CommandHandler("build", cmd_build))
+    app.add_handler(CommandHandler("review", cmd_review))
 
     # Messages
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
@@ -1080,6 +1450,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_control_callback, pattern=r"^ctl:"))
     app.add_handler(CallbackQueryHandler(handle_button_callback, pattern=r"^btn:"))
     app.add_handler(CallbackQueryHandler(handle_todos_callback, pattern=r"^todos_"))
+    app.add_handler(CallbackQueryHandler(handle_pipeline_callback, pattern=r"^pipeline:"))
     app.add_handler(CallbackQueryHandler(handle_newproject_callback, pattern=r"^newproj:"))
 
     # Error handler

@@ -25,6 +25,7 @@ output/
 .watched_projects
 .stopped_projects
 .last_projects/
+.teleclaude/
 .orchestra_*
 qa_state.json
 

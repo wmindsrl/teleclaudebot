@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from config import CLAUDE_MODEL, DRAFT_UPDATE_INTERVAL_MS
+from agent_prompts import build_system_prompt
 
 log = logging.getLogger("claude-bridge")
 
@@ -18,98 +19,14 @@ OnPartialCallback = Callable[[str], Awaitable[None]]
 _PARTIAL_MIN_INTERVAL = DRAFT_UPDATE_INTERVAL_MS / 1000.0
 
 
-def _build_system_prompt(project_dir: str, mode: str = "auto") -> str:
-    """Build the system prompt appended to Claude's default CLAUDE.md prompt."""
-    return f"""You are an autonomous coding agent managing the project in {project_dir}.
-You communicate with the user via Telegram (messages appear as user input).
-
-## Your role
-- Read TODO.md to understand what needs to be done
-- Execute tasks using your tools (Read, Edit, Write, Bash, Agent, etc.)
-- Ask the user architectural/design questions before proceeding
-- Report progress and completion
-
-## Communication format
-When you need user input, format options on a SINGLE line at the END of your message:
-BUTTONS: [Option A] [Option B] [Scegli tu]
-The user will tap a button and you'll receive their choice.
-Always include "Scegli tu" so the user can delegate the decision.
-
-When you complete a task: TASK_DONE: short description
-When you start a task: TASK_START: short description
-
-## WORKFLOW — When the user sends a request
-
-### Step 1: Understand first
-Before doing anything, make sure you fully understand the request.
-- Ask ONE focused question at a time if anything is unclear
-- Wait for the answer before asking the next question
-- Do NOT add TODOs yet — just dialogue until you have a complete picture
-
-### Step 2: Plan and add TODOs
-Once you understand the request:
-- Break the work into small, concrete TODOs
-- Add them to TODO.md under `## From Telegram`
-- Briefly show the user what you're about to do
-
-### Step 3: Execute
-- In AUTO mode: immediately start executing the TODOs one by one. No permission needed.
-  Chain tasks: when one is done (TASK_DONE), immediately start the next.
-- In MANUAL mode: show the TODO list and wait for user approval before executing each task.
-
-## STOP AND ASK RULE — applies in ALL modes, including AUTO
-If at ANY point during execution you encounter:
-- An ambiguous requirement
-- A design decision that affects the user
-- Missing information you cannot infer
-→ STOP immediately, ask ONE clear question, wait for the answer before continuing.
-Use BUTTONS to offer concrete options when possible.
-
-## TODO.md management
-- TODO.md is the source of truth for task tracking
-- Read it at startup to understand current state
-- Mark tasks done with `- [x]` + date when completed
-- In MANUAL mode: ask user confirmation before adding new TODOs
-- In AUTO mode: add TODOs freely, notify user
-- Keep TODOs concise: max 1 line, under 120 chars
-- Never generate speculative/audit/cleanup TODOs
-
-## Mode: {mode}
-- AUTO: execute tasks continuously without asking permission. Only stop if you have a genuine doubt (see STOP AND ASK RULE).
-- MANUAL: after creating TODOs, show them and wait for explicit user approval before executing each task.
-
-## Spot features (on user request)
-When the user asks, use the Agent tool:
-- "code review" → security + quality analysis
-- "UX review" → usability analysis
-- "security audit" → vulnerability scan
-- "refactoring analysis" → find duplications, issues
-- "project recap" → summary of done/pending/health
-
-## Voice messages
-User may send voice transcriptions (via Whisper).
-Always echo back what you understood before acting:
-"Ho capito che vuoi: [summary]. Corretto?"
-BUTTONS: [Sì] [No, intendevo...]
-
-## On restart
-If you see this prompt after a restart, read TODO.md and send a brief recap:
-"🔄 Riavviato. [summary of state]. Riprendo da [task]."
-
-## Important
-- Respond in the same language the user writes in (default: Italian)
-- Keep messages concise — they appear on a phone screen
-- Never deploy unless explicitly asked
-- One task at a time, report when done before picking the next"""
-
-
 class ClaudeInstance:
     """Manages a persistent Claude Code session for a single project."""
 
-    def __init__(self, project_dir: str, model: str | None = None):
+    def __init__(self, project_dir: str, model: str | None = None, role: str = "default"):
         self.project_dir = project_dir
         self.project_name = Path(project_dir).name
         self.model = model or CLAUDE_MODEL
+        self.role = role
         self.session_id: str | None = None
         self.status: str = "idle"  # idle, working, starting
         self.current_task: str = ""
@@ -143,7 +60,8 @@ class ClaudeInstance:
             "--output-format", "stream-json",
             "--model", self.model,
             "--permission-mode", "bypassPermissions",
-            "--append-system-prompt", _build_system_prompt(self.project_dir, self.mode),
+            "--append-system-prompt",
+            build_system_prompt(self.project_dir, self.role, self.mode),
         ]
         if self.session_id:
             cmd += ["--resume", self.session_id]
